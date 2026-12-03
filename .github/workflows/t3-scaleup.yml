@@ -1,0 +1,153 @@
+# T3 scale-up — Kaggle Santa, GitHub Actions CPU (rute cadangan Colab GPU)
+#
+# Kenapa file ini ada: kuota GPU gratis Colab habis 3 Des 16:06 WIB di tengah
+# decode shard 0 (~53/250). Rute ini melatih ulang + decode SELURUH bank
+# (1.000 puzzle) di runner CPU gratis, tanpa GPU dan tanpa biaya.
+#
+# Bukti kelayakan (diukur 3 Des 2026, VM CPU):
+# - Latih 10 epoch / 51.852 baris: 650 langkah dalam 170 dtk (3,8 langkah/dtk)
+#   -> 16.210 langkah total = ~71 mnt di VM 1,5 CPU -> ~30-50 mnt di runner
+#   Actions 4 CPU. Jauh di bawah batas 6 jam/job.
+# - Eval G1 (C2, 99 tugas, --batch): 5 tugas = 39 dtk di VM -> ~13 mnt
+#   untuk 99 tugas di VM, ~5-8 mnt di Actions. Hasil batched IDENTIK dengan
+#   per-state (1/5 di kedua jalur pada checkpoint uji).
+# - Decode per shard (250 puzzle, --batch): ~3-4 jam/shard di Actions 4 CPU
+#   (BATCH-SCORER-03DEC.md), di dalam batas 6 jam/job.
+#
+# Alur: train (latih + eval G1, gagal -> decode tidak jalan) ->
+#        decode matrix 4 shard paralel -> merge (total final + verdict G2).
+# Semua job CPU-only. Tidak ada secret, tidak ada push ke repo.
+#
+# Cara jalan (parent, via web UI GitHub — file ini TIDAK BISA di-push via
+# gh CLI karena token tanpa scope workflow):
+#   1. Di repo claracare101-prog/santa-actions-probe: Add file ->
+#      Create new file -> path .github/workflows/t3-scaleup.yml ->
+#      tempel SELURUH isi file ini -> Commit directly to main.
+#   2. Tab Actions -> workflow "t3-scaleup" -> Run workflow -> Run workflow.
+#   3. Tunggu: train ~1 jam, decode ~3-4 jam, merge ~5 mnt.
+#   4. Download artifact t3-submission-final/submission.csv, submit ke
+#      Kaggle kalau total < 125.232 (PROGRES) atau < 122.933 (MENANG).
+#
+# Kalau satu decode job timeout/gagal: artifact parsial (progress JSONL)
+# tetap ter-upload (if: always) -> download, lalu "Re-run failed jobs"
+# dari halaman run yang sama (artifact train job dipakai ulang).
+name: t3-scaleup
+
+on:
+  workflow_dispatch:
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install torch CPU + numpy
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet "torch==2.5.1" --index-url https://download.pytorch.org/whl/cpu "numpy>=2"
+          python -c "import torch, numpy; print('torch', torch.__version__, 'numpy', numpy.__version__)"
+      - name: Unpack payload
+        run: |
+          unzip -q data/t3_s4_scaleup_data_batch.zip -d payload
+          test -f payload/t3/t3_train.py
+          test -f payload/t3/t3_batch.py
+          test -f payload/t3/data/train_tensors_v2.npz
+          test -f payload/data/hf_puzzles.csv
+          test -f payload/data/merged_125232.csv
+      - name: Train 10 epochs (CPU)
+        run: |
+          python -u payload/t3/t3_train.py train --data payload/t3/data/train_tensors_v2.npz --out t3_model_full.pt --epochs 10 --batch-size 32 --lr 1e-3 --time-budget 5400 --device cpu 2>&1 | tee train.log
+          test -f t3_model_full.pt
+      - name: Eval G1 (C2, batched, CPU)
+        run: |
+          python -u payload/t3/t3_train.py eval --ckpt t3_model_full.pt --tasks payload/t3/tasks_c2.json --device cpu --batch 2>&1 | tee eval_c2.log
+          grep -q "gate (C2, baseline 9): True" eval_c2.log
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: t3-model-full
+          path: |
+            t3_model_full.pt
+            train.log
+            eval_c2.log
+          retention-days: 30
+
+  decode:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      matrix:
+        shard: [0, 1, 2, 3]
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install torch CPU + numpy
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet "torch==2.5.1" --index-url https://download.pytorch.org/whl/cpu "numpy>=2"
+          python -c "import torch, numpy; print('torch', torch.__version__, 'numpy', numpy.__version__)"
+      - name: Unpack payload
+        run: |
+          unzip -q data/t3_s4_scaleup_data_batch.zip -d payload
+          test -f payload/t3/t3_decode_bank.py
+          test -f payload/t3/t3_batch.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: t3-model-full
+          path: weights
+      - name: Decode shard ${{ matrix.shard }} (batched, CPU)
+        run: |
+          python -u payload/t3/t3_decode_bank.py decode --ckpt weights/t3_model_full.pt --shard-id ${{ matrix.shard }} --n-shards 4 --beam 32 --expand 64 --time-per-puzzle 240 --device cpu --batch --out submission_shard${{ matrix.shard }}.csv --progress decode_progress_shard${{ matrix.shard }}.jsonl 2>&1 | tee decode_shard${{ matrix.shard }}.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: t3-shard-${{ matrix.shard }}
+          path: |
+            submission_shard${{ matrix.shard }}.csv
+            decode_progress_shard${{ matrix.shard }}.jsonl
+            decode_shard${{ matrix.shard }}.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  merge:
+    needs: decode
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install torch CPU + numpy
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet "torch==2.5.1" --index-url https://download.pytorch.org/whl/cpu "numpy>=2"
+      - name: Unpack payload
+        run: |
+          unzip -q data/t3_s4_scaleup_data_batch.zip -d payload
+          test -f payload/t3/t3_decode_bank.py
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: t3-shard-*
+          path: shards
+          merge-multiple: true
+      - name: Merge + validate (verdict G2)
+        run: |
+          ls shards/
+          python -u payload/t3/t3_decode_bank.py merge --shards shards/submission_shard0.csv shards/submission_shard1.csv shards/submission_shard2.csv shards/submission_shard3.csv --out submission.csv 2>&1 | tee merge.log
+          test -f submission.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t3-submission-final
+          path: |
+            submission.csv
+            merge.log
+          retention-days: 90
