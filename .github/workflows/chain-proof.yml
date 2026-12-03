@@ -1,0 +1,24 @@
+name: chain-proof
+on:
+  workflow_dispatch:
+jobs:
+  chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          n=$(cat counter.txt 2>/dev/null || echo 0)
+          n=$((n + 1))
+          echo "$n" > counter.txt
+          echo "run ke-$n: $(date -u)"
+          sleep 30
+          echo "masih hidup: $(date -u)"
+      - run: |
+          git config user.name "chain-bot"
+          git config user.email "chain-bot@users.noreply.github.com"
+          git add counter.txt
+          git commit -m "chain proof run $(cat counter.txt)" || echo "nothing to commit"
+          git push
