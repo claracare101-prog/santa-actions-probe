@@ -1,0 +1,17 @@
+name: probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "runner up: $(date -u)"
+          nproc
+          free -h | head -2
+          python3 --version
+          curl -s -o /dev/null -w "internet kaggle.com: %{http_code}\n" https://www.kaggle.com
+          sleep 60
+          echo "still alive after 60s: $(date -u)"
